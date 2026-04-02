@@ -1,0 +1,7 @@
+/logs
+/data
+/jaco_play
+/uiuc_d3field_gifs
+*.sh
+/wandb
+/oxe_envlogger
