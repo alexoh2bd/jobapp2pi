@@ -5,6 +5,10 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
+    # Pin torch/torchvision so lerobot stays satisfied; install from cu128 index (see [tool.uv])
+    # so Blackwell (sm_120) gets kernels. Default PyPI Linux wheels top out at sm_90 → "no kernel image".
+    "torch==2.7.1",
+    "torchvision==0.22.1",
     "apache-beam>=2.72.0",
     "dm-reverb[tensorflow]>=0.13.0",
     "ipykernel>=7.2.0",
@@ -18,7 +22,20 @@ dependencies = [
     "tensorflow>=2.14.0",
     "tensorflow-datasets>=4.9.9",
     "tfds-nightly>=4.9.9.dev202510250044",
-    "timm>=0.9.0",
+    # OpenVLA modeling_prismatic requires timm <1.0 (breaking API in timm 1.x).
+    "timm>=0.9.10,<1.0.0",
     "transformers==4.40.1",
     "wandb>=0.25.1",
+    "scipy>=1.10.0",
+    "opencv-python-headless>=4.8.0",
 ]
+
+# Linux training nodes (e.g. RTX Pro 6000 / Blackwell): PyPI torch wheels lack sm_120; use official cu128 wheels.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }

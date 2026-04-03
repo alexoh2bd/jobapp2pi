@@ -1,81 +1,77 @@
 """
-OpenVLA-OFT fine-tuning on Kinova Gen3 + Robotiq 2f-85 via OXE-AugE.
+OpenVLA-OFT cross-embodiment fine-tuning via local OXE-AugE datasets.
 
 Pipeline
 --------
-1. Load all 16 OXE-AugE Kinova3-augmented datasets from HuggingFace (LeRobot format).
-2. Mix in original source robot data for embodiment diversity.
+1. Load all locally-downloaded OXE-AugE datasets from ./data/lerobot/.
+   Each dataset stores 8 robot augmentations per frame simultaneously:
+     kinova3 | widowX | sawyer | ur5e | jaco | kuka_iiwa | xarm7 | google_robot
+   → every episode yields 8× training triples, one per target robot.
+2. Use WeightedRandomSampler to give equal weight to each source-robot FAMILY
+   regardless of how many episodes that family has on disk.
 3. Fine-tune OpenVLA-OFT with LoRA (rank=32, all-linear, lr=5e-4, 25k steps).
+4. Pair indices are cached to ./data/pair_cache/ so the dataset builds in
+   seconds on subsequent runs.
 
 Action space: 7-DoF Cartesian delta [dx, dy, dz, drx, dry, drz, gripper]
-  - xyz:     delta end-effector position (metres)
-  - rot:     imaginary part of q_delta = q_next x q_cur^-1  (~axis-angle / 2)
-  - gripper: normalised gripper width in [-1, 1]
+  - xyz:     ee_pose[t+1, :3] - ee_pose[t, :3]
+  - rot:     imaginary part of canonical(q_next × q_cur⁻¹) with w ≥ 0 (matches pose_kinematics)
+  - gripper: joints[t, -1] normalised to [-1, 1]
 
 Usage (single GPU):
     python embody.py
 
-Usage (multi-GPU via torchrun / accelerate):
+Usage (multi-GPU via torchrun):
     torchrun --nproc_per_node=8 embody.py --batch_size 2 --grad_accum 4
-
-Requirements (add to pyproject.toml if missing):
-    peft>=0.11.0
-    accelerate>=0.30.0
-    wandb>=0.25.0   # optional; use --no_wandb to disable
 """
 
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import os
+import warnings
 from typing import List, Optional
 
+# TensorFlow is imported transitively (e.g. lerobot → datasets / rlds). Quiet startup spam.
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+
+warnings.filterwarnings(
+    "ignore",
+    message=".*resume_download.*",
+    category=FutureWarning,
+)
+warnings.filterwarnings(
+    "ignore",
+    message=".*Flash Attention 2\\.0.*",
+    category=UserWarning,
+)
+
+import json
 import numpy as np
 import torch
 import torch.nn as nn
+from pathlib import Path
 from PIL import Image
-from torch.utils.data import ConcatDataset, DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, WeightedRandomSampler
 
 # ---------------------------------------------------------------------------
-# OXE-AugE: 16 source datasets augmented to Kinova Gen3 + Robotiq 2f-85
-#
-# TODO: all names below marked 404 were wrong. Visit huggingface.co/oxe-auge,
-# find the exact repo names, and uncomment / replace them.
-#
-# Confirmed names (from dataloader.ipynb + first run logs):
-#   "oxe-auge/nyu_franka_play_dataset_val_augmented"  — notebook confirmed
-#   "oxe-auge/austin_buds_dataset_augmented"           — was actively fetching 507 files
-#
-# Naming pattern observed: some repos include a split infix (_val_, _train_)
-# and drop the _converted_externally_to_rlds suffix from the OXE TFDS name.
+# Dataset registry — imported from datasets.py (file-path load avoids clash
+# with the HuggingFace `datasets` library that lerobot imports transitively).
 # ---------------------------------------------------------------------------
-OXE_AUGE_KINOVA3_REPOS: List[str] = [
-    "oxe-auge/nyu_franka_play_dataset_val_augmented",   # confirmed
-    "oxe-auge/austin_buds_dataset_augmented",           # confirmed (repo exists)
-    # --- 404 on first run; replace with correct names from huggingface.co/oxe-auge ---
-    # "oxe-auge/fractal20220817_data_augmented",
-    # "oxe-auge/kuka_augmented",
-    # "oxe-auge/bridge_augmented",
-    # "oxe-auge/taco_play_augmented",
-    # "oxe-auge/jaco_play_augmented",
-    # "oxe-auge/berkeley_cable_routing_augmented",
-    # "oxe-auge/roboturk_augmented",
-    # "oxe-auge/nyu_door_opening_surprising_effectiveness_augmented",
-    # "oxe-auge/viola_augmented",
-    # "oxe-auge/berkeley_autolab_ur5_augmented",
-    # "oxe-auge/toto_augmented",
-    # "oxe-auge/language_table_augmented",
-    # "oxe-auge/columbia_cairlab_pusht_real_augmented",
-    # "oxe-auge/stanford_hydra_dataset_augmented",
-]
+import importlib.util as _ilu, sys as _sys
+_ds_path = os.path.join(os.path.dirname(__file__), "data_registry.py")
+_spec_mod = _ilu.spec_from_file_location("_robot_datasets", _ds_path)
+_robot_datasets = _ilu.module_from_spec(_spec_mod)           # type: ignore[arg-type]
+_sys.modules[_spec_mod.name] = _robot_datasets               # must register before exec
+_spec_mod.loader.exec_module(_robot_datasets)                # type: ignore[union-attr]
+LocalDatasetSpec  = _robot_datasets.LocalDatasetSpec
+ACTIVE_DATASETS   = _robot_datasets.ACTIVE_DATASETS
+AUGMENTED_ROBOTS  = _robot_datasets.AUGMENTED_ROBOTS    # dict[robot_key → display_name]
+LOCAL_ROOT        = _robot_datasets.LOCAL_ROOT
 
-# Key note from notebook: robot name in OXE-AugE HF datasets is "kinova3",
-# but the raw OXE envlogger uses "kinova_gen3". We use "kinova3" here.
-ROBOT = "kinova3"
-IMAGE_KEY = f"observation.images.{ROBOT}"
-EE_POSE_KEY = f"observation.{ROBOT}.ee_pose"   # (7,): xyz + quaternion xyzw
-JOINTS_KEY = f"observation.{ROBOT}.joints"     # (8,): 7 joints + gripper width
-ACTION_DIM = 7  # [dx, dy, dz, drx, dry, drz, gripper]
+from openvla_shared import ACTION_DIM, ContinuousActionHead
 
 
 # ---------------------------------------------------------------------------
@@ -103,17 +99,26 @@ class TrainConfig:
     save_every: int = 5_000
 
     # Data
-    repos: tuple = dataclasses.field(default_factory=lambda: tuple(OXE_AUGE_KINOVA3_REPOS))
+    # datasets    : which LocalDatasetSpec entries to load (default: all ACTIVE)
+    # target_robots: which of the 8 augmented robots to use (default: all)
+    # pair_cache_dir: where to cache per-repo pair indices so rebuild is instant
+    datasets: tuple = dataclasses.field(
+        default_factory=lambda: tuple(ACTIVE_DATASETS)
+    )
+    target_robots: tuple = dataclasses.field(
+        default_factory=lambda: tuple(AUGMENTED_ROBOTS.keys())
+    )
+    pair_cache_dir: str = "data/pair_cache"
     image_size: int = 224       # SigLIP / DINOv2 native resolution
 
     # Output
-    output_dir: str = "checkpoints/kinova3_openvla_oft"
+    output_dir: str = "checkpoints/cross_emb_openvla_oft"
 
     # Logging (Weights & Biases; main process only)
     use_wandb: bool = True
     wandb_project: str = "application-to-pi"
     wandb_run_name: Optional[str] = None
-    wandb_log_every: int = 100  # align with console; set 1 to log every step
+    wandb_log_every: int = 100
 
     # Hardware
     dtype: str = "bfloat16"
@@ -121,41 +126,101 @@ class TrainConfig:
 
 
 # ---------------------------------------------------------------------------
-# Dataset
+# Dataset helpers
 # ---------------------------------------------------------------------------
-class Kinova3OXEDataset(Dataset):
-    """Single OXE-AugE dataset yielding (pil_image, instruction, action) triples.
 
-    Actions are Cartesian deltas computed from consecutive ee_pose frames:
-      - translation:  ee_pose[t+1, :3] - ee_pose[t, :3]
-      - rotation:     imaginary part of q_next x q_cur^-1  (3-vector)
-      - gripper:      joints[t, -1] normalised to [-1, 1]
+def _tensor_to_pil(img_t: torch.Tensor, size: int) -> "Image.Image":
+    img_np = (img_t.permute(1, 2, 0).numpy() * 255).clip(0, 255).astype(np.uint8)
+    return Image.fromarray(img_np).resize((size, size), Image.BILINEAR)
 
-    Only consecutive frames within the same episode are used.
+
+def _decode_task(row: dict) -> str:
+    """Pull the task string from either the 'task' or 'natural_language_instruction' key."""
+    for key in ("task", "natural_language_instruction", "language_instruction"):
+        val = row.get(key)
+        if val is None:
+            continue
+        if isinstance(val, (bytes, bytearray)):
+            return val.decode("utf-8")
+        if isinstance(val, str) and val:
+            return val
+    return "pick and place"
+
+
+def _load_or_build_pairs(
+    hf_dataset,
+    cache_path: Path,
+    max_episodes: Optional[int],
+) -> List[int]:
+    """Return pair indices, loading from JSON cache when available."""
+    if cache_path.exists():
+        with cache_path.open() as f:
+            return json.load(f)
+
+    # Build episode array once
+    col = hf_dataset["episode_index"]
+    ep_arr = (
+        col.reshape(-1).numpy()
+        if isinstance(col, torch.Tensor)
+        else torch.stack(list(col)).reshape(-1).numpy()
+    )
+    all_pairs = np.flatnonzero(ep_arr[:-1] == ep_arr[1:]).tolist()
+
+    if max_episodes is not None:
+        keep = set(np.unique(ep_arr)[: max_episodes].tolist())
+        all_pairs = [i for i in all_pairs if ep_arr[i] in keep]
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with cache_path.open("w") as f:
+        json.dump(all_pairs, f)
+    return all_pairs
+
+
+# ---------------------------------------------------------------------------
+# RobotAugDataset  — one (local dataset × one target robot)
+# ---------------------------------------------------------------------------
+class RobotAugDataset(Dataset):
+    """Yields (pil_image, instruction, action) for one target robot from a
+    locally-stored OXE-AugE dataset.
+
+    Each local dataset contains 8 augmented robot views per frame; this class
+    exposes exactly one of them.  Create 8 instances (one per robot) to use
+    all augmentations from a single source dataset.
+
+    Action: 7-DoF Cartesian delta computed from consecutive ee_pose frames:
+      [dx, dy, dz]  — translation delta (metres)
+      [rx, ry, rz]  — imaginary part of canonical(q_next × q_cur⁻¹), w ≥ 0
+      [gripper]     — joints[-1] normalised to [-1, 1]
     """
 
-    def __init__(self, repo_id: str, image_size: int = 224) -> None:
+    def __init__(
+        self,
+        spec: LocalDatasetSpec,
+        robot: str,
+        image_size: int = 224,
+        pair_cache_dir: Optional[Path] = None,
+    ) -> None:
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-        self.ds = LeRobotDataset(repo_id)
+        self.robot = robot
         self.image_size = image_size
-        self._pairs = self._build_pairs()
+        self._img_key    = f"observation.images.{robot}"
+        self._ee_key     = f"observation.{robot}.ee_pose"   # (7,) xyz + quat xyzw
+        self._joints_key = f"observation.{robot}.joints"    # (N,) joints; last = gripper
+        self._robot_name = AUGMENTED_ROBOTS[robot]
 
-    def _build_pairs(self) -> List[int]:
-        """Return indices i where frame i and i+1 are in the same episode.
+        self.ds = LeRobotDataset(spec.repo_id, root=LOCAL_ROOT)
 
-        Uses the `episode_index` column in one pass. Do **not** loop with
-        `self.ds[i]` — that triggers full row loads (images/video) per index and
-        can take hours on large datasets.
-        """
-        hf = self.ds.hf_dataset
-        col = hf["episode_index"]
-        if isinstance(col, torch.Tensor):
-            ep = col.reshape(-1).numpy()
-        else:
-            ep = torch.stack(list(col)).reshape(-1).numpy()
-        same_ep = ep[:-1] == ep[1:]
-        return np.flatnonzero(same_ep).tolist()
+        slug = spec.repo_id.replace("/", "__")
+        ep_tag = f"_ep{spec.max_episodes}" if spec.max_episodes else ""
+        cache_file = (
+            Path(pair_cache_dir) / f"{slug}{ep_tag}.json"
+            if pair_cache_dir
+            else Path(os.devnull)   # won't be written
+        )
+        self._pairs = _load_or_build_pairs(
+            self.ds.hf_dataset, cache_file, spec.max_episodes
+        )
 
     def __len__(self) -> int:
         return len(self._pairs)
@@ -165,65 +230,101 @@ class Kinova3OXEDataset(Dataset):
         cur = self.ds[i]
         nxt = self.ds[i + 1]
 
-        # Image: (C, H, W) float in [0,1] -> PIL
-        img_t = cur[IMAGE_KEY]
-        img_np = (img_t.permute(1, 2, 0).numpy() * 255).clip(0, 255).astype(np.uint8)
-        pil = Image.fromarray(img_np).resize((self.image_size, self.image_size), Image.BILINEAR)
+        pil   = _tensor_to_pil(cur[self._img_key], self.image_size)
+        task  = _decode_task(cur)
+        instr = f"In: What action should the {self._robot_name} robot take to {task}?\nOut:"
 
-        # Instruction
-        instr = cur.get("language_instruction", b"pick and place")
-        if isinstance(instr, (bytes, bytearray)):
-            instr = instr.decode("utf-8")
-        elif not isinstance(instr, str):
-            instr = "pick and place"
-
-        # Action: 7-DoF Cartesian delta
-        ee_cur = cur[EE_POSE_KEY].float()   # (7,) xyz + quat xyzw
-        ee_nxt = nxt[EE_POSE_KEY].float()
-
-        delta_xyz = ee_nxt[:3] - ee_cur[:3]                         # (3,)
-        delta_rot = _quat_delta_imag(ee_cur[3:], ee_nxt[3:])        # (3,)
-        gripper = (cur[JOINTS_KEY].float()[-1:] * 2.0) - 1.0        # (1,)
-
-        action = torch.cat([delta_xyz, delta_rot, gripper], dim=0)  # (7,)
+        ee_cur = cur[self._ee_key].float()
+        ee_nxt = nxt[self._ee_key].float()
+        delta_xyz = ee_nxt[:3] - ee_cur[:3]
+        delta_rot = _quat_delta_imag_torch(ee_cur[3:], ee_nxt[3:])
+        gripper   = (cur[self._joints_key].float()[-1:] * 2.0) - 1.0
+        action    = torch.cat([delta_xyz, delta_rot, gripper])  # (7,)
 
         return {"pil_image": pil, "instruction": instr, "action": action}
 
 
-def _quat_delta_imag(q_cur: torch.Tensor, q_nxt: torch.Tensor) -> torch.Tensor:
-    """Imaginary part of q_delta = q_nxt x q_cur^-1  (unit-quaternion, xyzw convention).
+# ---------------------------------------------------------------------------
+def _quat_delta_imag_torch(q_cur: torch.Tensor, q_nxt: torch.Tensor) -> torch.Tensor:
+    """Imaginary part of q_delta = q_nxt × q_cur⁻¹  (unit-quaternion, xyzw)."""
+    from pose_kinematics import quat_delta_imag_np
 
-    For small rotations this approximates axis * sin(theta/2) ~ half the axis-angle.
+    out = quat_delta_imag_np(
+        q_cur.detach().float().cpu().numpy(),
+        q_nxt.detach().float().cpu().numpy(),
+    )
+    return torch.as_tensor(out, dtype=q_cur.dtype, device=q_cur.device)
+
+
+# ---------------------------------------------------------------------------
+def build_combined_dataset(
+    cfg: "TrainConfig",
+) -> tuple[ConcatDataset, WeightedRandomSampler]:
+    """Build (dataset, sampler) where the sampler gives equal weight to each
+    source-robot FAMILY regardless of how many episodes it has on disk.
+
+    Layout printed to stdout:
+      [family/robot]  repo_name  :  N pairs
+      ...
+      total: T samples across F families × 8 robots
     """
-    q_c = q_cur / (q_cur.norm() + 1e-8)
-    q_n = q_nxt / (q_nxt.norm() + 1e-8)
+    cache_dir = Path(cfg.pair_cache_dir) if cfg.pair_cache_dir else None
 
-    # q_cur^-1 = conjugate: negate xyz, keep w
-    cx, cy, cz, cw = -q_c[0], -q_c[1], -q_c[2], q_c[3]
-    nx, ny, nz, nw = q_n[0], q_n[1], q_n[2], q_n[3]
+    # ── 1. build one RobotAugDataset per (spec × robot) ──────────────────────
+    # Also track family membership so we can compute per-family weights.
+    splits:        List[Dataset] = []
+    family_labels: List[str]     = []   # parallel to splits
 
-    # Hamilton product q_n x q_c_inv
-    rx = nw * cx + nx * cw + ny * cz - nz * cy
-    ry = nw * cy - nx * cz + ny * cw + nz * cx
-    rz = nw * cz + nx * cy - ny * cx + nz * cw
+    for spec in cfg.datasets:
+        for robot in cfg.target_robots:
+            try:
+                ds = RobotAugDataset(
+                    spec, robot,
+                    image_size=cfg.image_size,
+                    pair_cache_dir=cache_dir,
+                )
+                splits.append(ds)
+                family_labels.append(spec.family)
+                print(
+                    f"  [{spec.family:12s}/{robot:12s}]"
+                    f"  {spec.repo_id.split('/')[-1]}: {len(ds):,} pairs"
+                )
+            except Exception as exc:
+                print(f"  WARNING — skipping {spec.repo_id}/{robot}: {exc}")
 
-    return torch.stack([rx, ry, rz])
-
-
-def build_combined_dataset(cfg: TrainConfig) -> Dataset:
-    splits: List[Dataset] = []
-    for repo_id in cfg.repos:
-        try:
-            ds = Kinova3OXEDataset(repo_id, image_size=cfg.image_size)
-            splits.append(ds)
-            print(f"  [data] {repo_id}: {len(ds):,} pairs")
-        except Exception as exc:
-            print(f"  [data] WARNING — skipping {repo_id}: {exc}")
     if not splits:
-        raise RuntimeError("No datasets loaded. Verify repo IDs at huggingface.co/oxe-auge.")
+        raise RuntimeError("No datasets loaded. Check LOCAL_ROOT in datasets.py.")
+
+    # ── 2. balanced weights — equal total weight per source family ────────────
+    # weight_i = 1 / (count_of_samples_in_family_i)
+    # This ensures E[samples from family A] == E[samples from family B].
+    family_sizes: dict[str, int] = {}
+    for ds, fam in zip(splits, family_labels):
+        family_sizes[fam] = family_sizes.get(fam, 0) + len(ds)
+
+    weights: List[float] = []
+    for ds, fam in zip(splits, family_labels):
+        w = 1.0 / family_sizes[fam]
+        weights.extend([w] * len(ds))
+
     combined = ConcatDataset(splits)
-    print(f"  [data] total: {len(combined):,} pairs")
-    return combined
+    sampler  = WeightedRandomSampler(
+        weights,
+        num_samples=len(combined),
+        replacement=True,
+    )
+
+    n_families = len(family_sizes)
+    n_robots   = len(cfg.target_robots)
+    print(
+        f"\n  [data] {len(combined):,} total samples"
+        f" | {n_families} families × {n_robots} robots"
+        f" | {len(splits)} virtual datasets"
+    )
+    for fam, sz in sorted(family_sizes.items()):
+        print(f"         family '{fam}': {sz:,} samples (w={1/sz:.2e})")
+
+    return combined, sampler
 
 
 def _collate_fn(batch: list) -> dict:
@@ -232,6 +333,32 @@ def _collate_fn(batch: list) -> dict:
         "instructions": [item["instruction"] for item in batch],
         "actions": torch.stack([item["action"] for item in batch]),  # (B, 7)
     }
+
+
+def _dataloader_num_workers() -> int:
+    """Cap workers to CPU affinity so PyTorch does not warn (e.g. Slurm cgroups)."""
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 1
+    return min(4, max(0, n - 1))
+
+
+def _flash_attn_importable() -> bool:
+    return importlib.util.find_spec("flash_attn") is not None
+
+
+def _resolve_attn_implementation(cfg: TrainConfig) -> str:
+    """Prefer FlashAttention2 when requested and installed; else PyTorch SDPA."""
+    if not cfg.use_flash_attn:
+        return "sdpa"
+    if _flash_attn_importable():
+        return "flash_attention_2"
+    print(
+        "[model] flash_attn is not installed — using SDPA. "
+        "Install flash-attn on the GPU node or pass --no_flash_attn to silence."
+    )
+    return "sdpa"
 
 
 # ---------------------------------------------------------------------------
@@ -255,7 +382,7 @@ def build_model_and_processor(cfg: TrainConfig):
         "float32": torch.float32,
     }
     torch_dtype = dtype_map[cfg.dtype]
-    attn_impl = "flash_attention_2" if cfg.use_flash_attn else "sdpa"
+    attn_impl = _resolve_attn_implementation(cfg)
 
     print(f"[model] Loading {cfg.model_id} (dtype={cfg.dtype}, attn={attn_impl}) ...")
     processor = AutoProcessor.from_pretrained(cfg.model_id, trust_remote_code=True)
@@ -281,36 +408,20 @@ def build_model_and_processor(cfg: TrainConfig):
 
 
 # ---------------------------------------------------------------------------
-# OFT action head: continuous regression replacing discrete token prediction
-# ---------------------------------------------------------------------------
-class ContinuousActionHead(nn.Module):
-    """2-layer MLP: LLM last-token hidden state -> 7-DoF Cartesian action.
-
-    This is the core of the OFT recipe — replaces next-token action prediction
-    with direct continuous regression, enabling 25-50x faster inference.
-    """
-
-    def __init__(self, hidden_size: int, action_dim: int = ACTION_DIM) -> None:
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(hidden_size, hidden_size // 2),
-            nn.GELU(),
-            nn.Linear(hidden_size // 2, action_dim),
-        )
-
-    def forward(self, last_hidden: torch.Tensor) -> torch.Tensor:
-        return self.net(last_hidden.float())
-
-
-# ---------------------------------------------------------------------------
 # Training
 # ---------------------------------------------------------------------------
 def train(cfg: TrainConfig) -> None:
     from accelerate import Accelerator
+    from accelerate.utils import DistributedDataParallelKwargs
 
+    # LoRA + vision-language models often skip subsets of parameters in a forward;
+    # DDP requires find_unused_parameters=True when WORLD_SIZE>1.
     accelerator = Accelerator(
         mixed_precision="bf16" if cfg.dtype == "bfloat16" else "fp16",
         gradient_accumulation_steps=cfg.grad_accum,
+        kwargs_handlers=[
+            DistributedDataParallelKwargs(find_unused_parameters=True),
+        ],
     )
     is_main = accelerator.is_main_process
 
@@ -323,7 +434,8 @@ def train(cfg: TrainConfig) -> None:
         import wandb
 
         cfg_dict = dataclasses.asdict(cfg)
-        cfg_dict["repos"] = list(cfg.repos)
+        cfg_dict["datasets"]      = [s.repo_id for s in cfg.datasets]
+        cfg_dict["target_robots"] = list(cfg.target_robots)
         wb = wandb.init(
             project=cfg.wandb_project,
             name=cfg.wandb_run_name,
@@ -333,16 +445,17 @@ def train(cfg: TrainConfig) -> None:
     # Data
     if is_main:
         print("[train] Building dataset ...")
-    dataset = build_combined_dataset(cfg)
+    dataset, sampler = build_combined_dataset(cfg)
+    nw = _dataloader_num_workers()
     loader = DataLoader(
         dataset,
         batch_size=cfg.batch_size,
-        shuffle=True,
-        num_workers=min(4, os.cpu_count() or 1),
-        pin_memory=True,
+        sampler=sampler,          # WeightedRandomSampler — no shuffle
+        num_workers=nw,
+        pin_memory=torch.cuda.is_available(),
         drop_last=True,
         collate_fn=_collate_fn,
-        persistent_workers=True,
+        persistent_workers=nw > 0,
     )
 
     # Model + action head
@@ -399,13 +512,10 @@ def train(cfg: TrainConfig) -> None:
             batch = next(loader_iter)
 
         with accelerator.accumulate(model):
-            prompts = [
-                f"In: What action should the robot take to {instr}?\nOut:"
-                for instr in batch["instructions"]
-            ]
+            # Instructions already contain the full "In: … robot … Out:" prompt.
             inputs = processor(
                 images=batch["pil_images"],
-                text=prompts,
+                text=batch["instructions"],
                 return_tensors="pt",
                 padding=True,
             ).to(accelerator.device)
@@ -471,7 +581,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="OpenVLA-OFT fine-tuning on Kinova3 via OXE-AugE"
+        description="OpenVLA-OFT cross-embodiment fine-tuning via OXE-AugE"
     )
     parser.add_argument("--model_id", default="openvla/openvla-7b")
     parser.add_argument("--lora_rank", type=int, default=32)
@@ -481,22 +591,19 @@ if __name__ == "__main__":
     parser.add_argument("--grad_accum", type=int, default=1)
     parser.add_argument("--num_steps", type=int, default=25_000)
     parser.add_argument("--save_every", type=int, default=5_000)
-    parser.add_argument("--output_dir", default="data/cpt_kinova3_openvla_oft")
-    parser.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    parser.add_argument("--output_dir", default="checkpoints/cross_emb_openvla_oft")
+    parser.add_argument("--pair_cache_dir", default="data/pair_cache",
+                        help="Directory for cached pair indices (speeds up restarts)")
+    parser.add_argument("--dtype", default="bfloat16",
+                        choices=["bfloat16", "float16", "float32"])
     parser.add_argument("--no_flash_attn", action="store_true")
-    parser.add_argument(
-        "--repos", nargs="+", default=None, metavar="HF_REPO_ID",
-        help="Override dataset list (default: all 16 OXE-AugE Kinova3 repos)",
-    )
-    parser.add_argument("--no_wandb", action="store_true", help="Disable Weights & Biases logging")
+    parser.add_argument("--robots", nargs="+", default=None, metavar="ROBOT",
+                        help=f"Subset of target robots (default: all 8). "
+                             f"Choices: {list(AUGMENTED_ROBOTS)}")
+    parser.add_argument("--no_wandb", action="store_true")
     parser.add_argument("--wandb_project", default="application-to-pi")
     parser.add_argument("--wandb_run_name", default=None)
-    parser.add_argument(
-        "--wandb_log_every",
-        type=int,
-        default=100,
-        help="Log train/loss and train/lr to W&B every N steps",
-    )
+    parser.add_argument("--wandb_log_every", type=int, default=100)
     args = parser.parse_args()
 
     cfg = TrainConfig(
@@ -509,9 +616,10 @@ if __name__ == "__main__":
         num_steps=args.num_steps,
         save_every=args.save_every,
         output_dir=args.output_dir,
+        pair_cache_dir=args.pair_cache_dir,
         dtype=args.dtype,
         use_flash_attn=not args.no_flash_attn,
-        repos=tuple(args.repos) if args.repos else tuple(OXE_AUGE_KINOVA3_REPOS),
+        target_robots=tuple(args.robots) if args.robots else tuple(AUGMENTED_ROBOTS.keys()),
         use_wandb=not args.no_wandb,
         wandb_project=args.wandb_project,
         wandb_run_name=args.wandb_run_name,
