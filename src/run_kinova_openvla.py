@@ -10,6 +10,9 @@ Dry-run (no robot, no kortex_api):
 
 Robot:
   PYTHONPATH=src python src/run_kinova_openvla.py --checkpoint_dir ... --image x.png --robot_ip 192.168.1.10
+
+Record image + action (+ predicted pose) episodes (LeRobot-friendly folders):
+  PYTHONPATH=src python src/run_kinova_openvla.py ... --record_dir ./data/inference_episodes --max_steps 500
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ if __name__ == "__main__":
     if _src not in sys.path:
         sys.path.insert(0, _src)
 
+from inference_recording import InferenceEpisodeRecorder, next_episode_index
 from kortex_client import (
     KortexConnectionConfig,
     default_reference_frame_base,
@@ -71,6 +75,7 @@ def _run_loop(
     v_max: float,
     omega_max: float,
     resync_every: int,
+    recorder: Optional[InferenceEpisodeRecorder] = None,
 ) -> None:
     dt = 1.0 / rate_hz
     ref_frame = None
@@ -111,29 +116,40 @@ def _run_loop(
                     f"pose[:3]={np.round(pose_pred[:3], 4)}"
                 )
 
+            if recorder is not None:
+                recorder.append_step(
+                    pil,
+                    delta,
+                    predicted_ee_pose=pose_pred,
+                )
+
             step += 1
             elapsed = time.perf_counter() - t_loop
             sleep_t = max(0.0, dt - elapsed)
             if sleep_t > 0:
                 time.sleep(sleep_t)
 
-    if dry_run:
-        body(None)
-        return
-
-    cfg = KortexConnectionConfig(
-        ip=robot_ip,
-        username=robot_user,
-        password=robot_password,
-    )
-    with kortex_tcp_session(cfg) as kortex:
-        try:
-            body(kortex)
-        finally:
-            try:
-                kortex.stop()
-            except Exception:
-                pass
+    try:
+        if dry_run:
+            body(None)
+        else:
+            cfg = KortexConnectionConfig(
+                ip=robot_ip,
+                username=robot_user,
+                password=robot_password,
+            )
+            with kortex_tcp_session(cfg) as kortex:
+                try:
+                    body(kortex)
+                finally:
+                    try:
+                        kortex.stop()
+                    except Exception:
+                        pass
+    finally:
+        if recorder is not None:
+            out = recorder.finalize()
+            print(f"[record] episode saved to {out}", flush=True)
 
 
 def main() -> int:
@@ -164,6 +180,18 @@ def main() -> int:
     p.add_argument("--resync_every", type=int, default=0)
     p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
     p.add_argument("--no_flash_attn", action="store_true")
+    p.add_argument(
+        "--record_dir",
+        type=str,
+        default=None,
+        help="If set, save each step's camera image and 7-DoF action under episode_*/ (LeRobot-friendly layout)",
+    )
+    p.add_argument(
+        "--record_episode",
+        type=int,
+        default=None,
+        help="Episode index for folder name (default: next free under record_dir)",
+    )
     args = p.parse_args()
 
     if args.image is None and args.camera is None:
@@ -183,6 +211,23 @@ def main() -> int:
     )
 
     pil_cache: list[Optional[Image.Image]] = [None]
+
+    recorder: Optional[InferenceEpisodeRecorder] = None
+    if args.record_dir:
+        ep_idx = (
+            args.record_episode
+            if args.record_episode is not None
+            else next_episode_index(args.record_dir)
+        )
+        recorder = InferenceEpisodeRecorder(
+            args.record_dir,
+            episode_index=ep_idx,
+            instruction=args.instruction,
+            prompt=prompt,
+            rate_hz=float(args.rate_hz),
+            checkpoint_dir=os.path.abspath(args.checkpoint_dir),
+            extra={"dry_run": args.dry_run, "robot_ip": args.robot_ip},
+        )
 
     def get_pil() -> Image.Image:
         if args.camera is not None:
@@ -207,6 +252,7 @@ def main() -> int:
         v_max=float(args.v_max),
         omega_max=float(args.omega_max),
         resync_every=int(args.resync_every),
+        recorder=recorder,
     )
     return 0
 

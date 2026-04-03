@@ -125,24 +125,35 @@ def run_inference_loop(
     rate_hz: float,
     num_steps: int,
     log: bool = True,
+    recorder: Optional[object] = None,
 ) -> None:
-    """Dry-run: print actions at fixed rate (no robot)."""
+    """Dry-run: print actions at fixed rate (no robot). Optional episode recording."""
     dt = 1.0 / rate_hz
-    for i in range(num_steps):
-        t0 = time.perf_counter()
-        delta = predict_action_delta(
-            processor, model, action_head, pil_image, instruction, device
-        )
-        if log:
-            print(f"step {i} delta={np.array2string(delta, precision=4)}")
-        elapsed = time.perf_counter() - t0
-        sleep = max(0.0, dt - elapsed)
-        if sleep > 0:
-            time.sleep(sleep)
+    rec = recorder
+    try:
+        for i in range(num_steps):
+            t0 = time.perf_counter()
+            delta = predict_action_delta(
+                processor, model, action_head, pil_image, instruction, device
+            )
+            if log:
+                print(f"step {i} delta={np.array2string(delta, precision=4)}")
+            if rec is not None:
+                rec.append_step(pil_image, delta)
+            elapsed = time.perf_counter() - t0
+            sleep = max(0.0, dt - elapsed)
+            if sleep > 0:
+                time.sleep(sleep)
+    finally:
+        if rec is not None:
+            out = rec.finalize()
+            print(f"[record] episode saved to {out}", flush=True)
 
 
 if __name__ == "__main__":
     import argparse
+
+    from inference_recording import InferenceEpisodeRecorder, next_episode_index
 
     _p = argparse.ArgumentParser(description="OpenVLA-OFT inference at fixed rate (no robot)")
     _p.add_argument("--checkpoint_dir", type=str, required=True)
@@ -158,6 +169,8 @@ if __name__ == "__main__":
     _p.add_argument("--model_id", type=str, default=None)
     _p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
     _p.add_argument("--no_flash_attn", action="store_true")
+    _p.add_argument("--record_dir", type=str, default=None)
+    _p.add_argument("--record_episode", type=int, default=None)
     _args = _p.parse_args()
 
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -172,6 +185,21 @@ if __name__ == "__main__":
     _prompt = (
         f"In: What action should the {_args.robot_name} robot take to {_args.instruction}?\nOut:"
     )
+    _rec = None
+    if _args.record_dir:
+        _ep = (
+            _args.record_episode
+            if _args.record_episode is not None
+            else next_episode_index(_args.record_dir)
+        )
+        _rec = InferenceEpisodeRecorder(
+            _args.record_dir,
+            episode_index=_ep,
+            instruction=_args.instruction,
+            prompt=_prompt,
+            rate_hz=float(_args.rate_hz),
+            checkpoint_dir=os.path.abspath(_args.checkpoint_dir),
+        )
     run_inference_loop(
         _proc,
         _model,
@@ -182,4 +210,5 @@ if __name__ == "__main__":
         _args.rate_hz,
         _args.num_steps,
         log=True,
+        recorder=_rec,
     )
